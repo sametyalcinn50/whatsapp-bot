@@ -1,0 +1,136 @@
+import time
+from datetime import datetime
+import os
+import openpyxl
+from openpyxl import Workbook
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.common.exceptions import StaleElementReferenceException
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from webdriver_manager.chrome import ChromeDriverManager
+
+def mesaj_kaydi_var_mi(kayit_listesi, yeni_mesaj):
+    return yeni_mesaj in kayit_listesi
+
+def excel_kaydet(grup, baslangic, bitis, sure, giderildi_mesaj, ariza_mesaji):
+    dosya = "ariza_kaydi.xlsx"
+    try:
+        if not os.path.exists(dosya):
+            kitap = Workbook()
+            sayfa = kitap.active
+            sayfa.append(["Grup", "Başlangıç", "Bitiş", "Geçen Süre", "Giderildi Mesajı", "Arıza Mesajı"])
+        else:
+            kitap = openpyxl.load_workbook(dosya)
+            sayfa = kitap.active
+
+        sayfa.append([
+            grup,
+            baslangic.strftime("%Y-%m-%d %H:%M:%S"),
+            bitis.strftime("%Y-%m-%d %H:%M:%S"),
+            str(sure).split('.')[0],
+            giderildi_mesaj,
+            ariza_mesaji
+        ])
+        kitap.save(dosya)
+        print("✅ Excel kaydı tamamlandı.")
+    except PermissionError:
+        print("❌ Excel dosyası açık olduğu için kayıt yapılamıyor. Lütfen kapatıp tekrar deneyin.")
+
+def normalize_text(text):
+    replacements = {
+        "ı": "i", "İ": "i",
+        "ş": "s", "Ş": "s",
+        "ö": "o", "Ö": "o",
+        "ü": "u", "Ü": "u",
+        "ç": "c", "Ç": "c",
+        "ğ": "g", "Ğ": "g"
+    }
+    for k, v in replacements.items():
+        text = text.replace(k, v)
+    return text.lower().strip()
+
+def main():
+    grup_adi = "Seykar fritoz"
+    kayitli_mesajlar = []
+    ariza_baslangic = None
+    ariza_mesaji = ""
+    ariza_aktif = False
+
+    # ChromeDriver otomatik indiriliyor
+    service = Service(ChromeDriverManager().install())
+    options = webdriver.ChromeOptions()
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--headless")  # Railway'de tarayıcı arayüzü yok, headless çalışmalı
+
+    driver = webdriver.Chrome(service=service, options=options)
+
+    try:
+        driver.get("https://web.whatsapp.com/")
+        print("🔄 WhatsApp Web yükleniyor, QR kodu okutun (ilk sefer için)...")
+
+        WebDriverWait(driver, 90).until(
+            EC.presence_of_element_located((By.ID, "pane-side"))
+        )
+        print("✅ Giriş başarılı, grup aranıyor...")
+
+        arama = WebDriverWait(driver, 15).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "div[contenteditable='true'][data-tab='3']"))
+        )
+        arama.send_keys(grup_adi)
+        time.sleep(2)
+        driver.find_element(By.XPATH, f"//span[@title='{grup_adi}']").click()
+        print(f"📂 '{grup_adi}' grubuna girildi.")
+
+        while True:
+            try:
+                mesajlar = driver.find_elements(By.CSS_SELECTOR, "#main div.message-in")
+                if not mesajlar:
+                    time.sleep(5)
+                    continue
+
+                try:
+                    son_mesaj = mesajlar[-1].get_attribute("textContent").strip()
+                except StaleElementReferenceException:
+                    print("⚠️ Mesaj DOM'dan silindi, atlanıyor.")
+                    continue
+
+                mesaj_lower = normalize_text(son_mesaj)
+
+                if mesaj_kaydi_var_mi(kayitli_mesajlar, son_mesaj):
+                    continue
+
+                if "ariza" in mesaj_lower and ("hat durdu" in mesaj_lower or "hat kapandi" in mesaj_lower):
+                    ariza_baslangic = datetime.now()
+                    ariza_mesaji = son_mesaj
+                    ariza_aktif = True
+                    print("🚨 Arıza başlatıldı.")
+
+                elif "ariza" in mesaj_lower and "giderildi" in mesaj_lower and ariza_aktif and ariza_baslangic:
+                    ariza_bitis = datetime.now()
+                    sure = ariza_bitis - ariza_baslangic
+                    print(f"✅ Arıza giderildi. Süre: {str(sure).split('.')[0]}")
+                    excel_kaydet(grup_adi, ariza_baslangic, ariza_bitis, sure, son_mesaj, ariza_mesaji)
+                    ariza_baslangic = None
+                    ariza_mesaji = ""
+                    ariza_aktif = False
+
+                kayitli_mesajlar.append(son_mesaj)
+
+            except Exception as e:
+                print("⚠️ Genel hata:", e)
+
+            time.sleep(10)
+
+    finally:
+        try:
+            driver.quit()
+        except:
+            pass
+
+if __name__ == "__main__":
+    main()
